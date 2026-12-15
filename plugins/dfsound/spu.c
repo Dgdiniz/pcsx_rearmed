@@ -1246,6 +1246,13 @@ int CALLBACK SPUplayCDDAchannel(short *pcm, int nbytes, unsigned int cycle, int 
 void CALLBACK SPUsetCDvol(unsigned char ll, unsigned char lr,
   unsigned char rl, unsigned char rr, unsigned int cycle)
 {
+ // The volumes a loaded state brings are the ones the samples still to be
+ // mixed were going to get: they are set without running the unit, which
+ // would mix those samples with the volumes of the machine that was there
+ // before, and move the machine in the loading of a state.
+ if (spu.cdvolAfterLoad)
+  spu.cdvolAfterLoad = 0;
+ else
  if (spu.XAPlay != spu.XAFeed || spu.CDDAPlay != spu.CDDAFeed)
   do_samples(cycle, 1);
  spu.cdv.ll = ll;

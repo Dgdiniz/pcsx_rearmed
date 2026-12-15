@@ -1768,10 +1768,13 @@ int cdrFreeze(void *f, int Mode) {
 	u8 tmpp[3];
 
 	cdr.freeze_ver = 0x63647203;
+	// a state has the count of parameters of the moment it is taken, not
+	// of the last state taken before (the field is read nowhere else)
+	if (Mode == 1)
+		cdr.ParamP = cdr.ParamC;
 	gzfreeze(&cdr, sizeof(cdr));
 	
 	if (Mode == 1) {
-		cdr.ParamP = cdr.ParamC;
 		tmp = cdr.FifoOffset;
 	}
 
@@ -1782,7 +1785,12 @@ int cdrFreeze(void *f, int Mode) {
 		getCdInfo();
 
 		cdr.FifoOffset = tmp < DATA_SIZE ? tmp : DATA_SIZE;
-		cdr.FifoSize = (cdr.Mode & MODE_SIZE_2340) ? 2340 : 2048 + 12;
+		// the fifo keeps the size it was given when it was filled: the mode
+		// may have changed since, and a drive that has read nothing yet has
+		// none. Only a state from an older version, which may not have the
+		// size, gets it from the mode.
+		if (cdr.freeze_ver < 0x63647203)
+			cdr.FifoSize = (cdr.Mode & MODE_SIZE_2340) ? 2340 : 2048 + 12;
 		if (cdr.SubqForwardSectors > SUBQ_FORWARD_SECTORS)
 			cdr.SubqForwardSectors = SUBQ_FORWARD_SECTORS;
 
@@ -1794,8 +1802,11 @@ int cdrFreeze(void *f, int Mode) {
 			tmpp[2] = btoi(tmpp[2]);
 		}
 		cdr.Prev[0] = 0xff;
-		if (tmpp[0] != 0xff)
-			ReadTrack(tmpp);
+		if (tmpp[0] != 0xff && !ReadTrack(tmpp))
+			// a position the image cannot give, as 00:00:00 for a drive that
+			// has read nothing yet: it stays the drive's, as in the machine
+			// that saved, not unknown
+			memcpy(cdr.Prev, tmpp, sizeof(tmpp));
 
 		if (cdr.Play) {
 			if (cdr.freeze_ver < 0x63647202)

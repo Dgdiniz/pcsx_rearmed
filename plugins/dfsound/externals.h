@@ -245,6 +245,7 @@ typedef struct
  void (CALLBACK *scheduleCallback)(unsigned int);
 
  const struct xa_decode * xapGlobal;
+ int            cdvolAfterLoad;                        // the next cd volume set comes from a loaded state
  unsigned int  * XAFeed;
  unsigned int  * XAPlay;
  unsigned int  * XAStart;

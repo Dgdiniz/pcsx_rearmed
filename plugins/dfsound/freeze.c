@@ -136,6 +136,67 @@ typedef struct
 
 } SPUOSSFreeze_t;
 
+// What the xa buffer still has to play, as it is, after SPUOSSFreeze_t, and
+// where in the ring it plays from. A load otherwise feeds the last sector
+// again, which gives back at most one sector where the buffer may hold more,
+// and the machine that loads then has another amount waiting than the machine
+// that saved. The place counts too: FeedXA treats a ring that fills up
+// differently when the playing position is at its start.
+typedef struct
+{
+ uint32_t   magic;
+ uint32_t   count;                                     // samples that follow
+ uint32_t   play_at;                                   // XAPlay - XAStart; ~0 when not kept
+} SPUXaTail_t;
+
+#define XA_TAIL_MAGIC 0x33584c52u                      // "RLX3"
+#define XA_TAIL_MAX   12288                            // a sector of 9 408 and more
+
+// The January copy's block: the magic and the count, no place in the ring,
+// its samples played from the ring's start. Its states are read as it wrote
+// them.
+#define XA_TAIL_MAGIC_V1 0x31584c52u                   // "RLX1"
+#define XA_TAIL_HEADER_V1 (2 * sizeof(uint32_t))
+
+// And, after the xa samples, the output already mixed and not yet handed to
+// the frontend, which happens once a frame. cycles_played counts it as
+// played: a machine that loads the state without it never hands it out.
+typedef struct
+{
+ uint32_t   magic;
+ uint32_t   count;                                     // stereo samples that follow
+} SPUOutTail_t;
+
+#define OUT_TAIL_MAGIC 0x32584c52u                     // "RLX2"
+#define OUT_TAIL_MAX   1024                            // at a frame's end, a few
+
+// in SPUCHAN_orig::iIrqDone
+#define CHAN_FLAG_STARTING    1
+#define CHAN_FLAG_IGNORE_LOOP 2
+#define CHAN_FLAG_DEAD        4
+#define CHAN_FLAGS_SAVED      0x100
+
+// The size of the header of the xa block after SPUOSSFreeze_t, as the state
+// has it, or 0 when it has none, or one that does not fit in it.
+static unsigned int xa_tail_header(const SPUFreeze_t *pF,
+  const SPUOSSFreeze_t *pFO, unsigned int ossOffset)
+{
+ const SPUXaTail_t *tail = (const SPUXaTail_t *)(pFO + 1);
+ unsigned int at = ossOffset + sizeof(*pFO), header;
+ if (pF->Size < at + XA_TAIL_HEADER_V1)
+  return 0;
+ if (tail->magic == XA_TAIL_MAGIC)
+  header = sizeof(SPUXaTail_t);
+ else if (tail->magic == XA_TAIL_MAGIC_V1)
+  header = XA_TAIL_HEADER_V1;
+ else
+  return 0;
+ if (tail->count > XA_TAIL_MAX
+     || pF->Size < at + header + tail->count * sizeof(uint32_t))
+  return 0;
+ return header;
+}
+
 ////////////////////////////////////////////////////////////////////////
 
 static void LoadStateV5(SPUOSSFreeze_t * pFO, uint32_t cycles);
@@ -186,6 +247,15 @@ static void save_channel(SPUCHAN_orig *d, const SPUCHAN *s, int ch)
  d->ADSRX.EnvelopeVol = (uint32_t)s->ADSRX.EnvelopeVol << 16;
  d->ADSRX.StepCounter = s->ADSRX.StepCounter;
  d->ADSRX.lVolume = d->bOn; // hmh
+ // three flags the original struct has no place for, in a field it does
+ // not use: a channel between its key on and its first block, a loop
+ // address the game has set itself, and a silent channel that has stopped.
+ // Without them a machine that loads the state mixes the envelope of a
+ // starting channel at once, and may switch the channel off.
+ d->iIrqDone = CHAN_FLAGS_SAVED;
+ if (s->bStarting) d->iIrqDone |= CHAN_FLAG_STARTING;
+ if (s->bIgnoreLoop) d->iIrqDone |= CHAN_FLAG_IGNORE_LOOP;
+ if (spu.dwChannelDead & (1<<ch)) d->iIrqDone |= CHAN_FLAG_DEAD;
 }
 
 static void load_channel(SPUCHAN *d, const SPUCHAN_orig *s, int ch)
@@ -229,6 +299,12 @@ static void load_channel(SPUCHAN *d, const SPUCHAN_orig *s, int ch)
  d->ADSRX.StepCounter = s->ADSRX.StepCounter;
  if (s->bOn) spu.dwChannelsAudible |= 1<<ch;
  else d->ADSRX.EnvelopeVol = 0;
+ if (s->iIrqDone & CHAN_FLAGS_SAVED)
+  {
+   d->bStarting = !!(s->iIrqDone & CHAN_FLAG_STARTING);
+   d->bIgnoreLoop = !!(s->iIrqDone & CHAN_FLAG_IGNORE_LOOP);
+   if (s->iIrqDone & CHAN_FLAG_DEAD) spu.dwChannelDead |= 1<<ch;
+  }
 }
 
 // force load from regArea to variables
@@ -247,11 +323,14 @@ long DoFreeze(int ulFreezeMode, struct SPUFreeze * pF, unsigned short **ram,
  void * pF2, unsigned int cycles)
 {
  SPUOSSFreeze_t * pFO = NULL;
+ const SPUXaTail_t * xa_tail = NULL;
  sample_buf_rvb *sb_rvb = &spu.sb_rvb;
  unsigned int ossOffset = sizeof(SPUFreeze_t) + 512*1024; // when combined
+ unsigned int cycles_played, tail_header = 0;
  int i, j;
 
- assert(sizeof(SPUOSSFreeze_t) <= SPUFREEZE_F2_MAX_SIZE);
+ assert(sizeof(SPUOSSFreeze_t) + sizeof(SPUXaTail_t) + XA_TAIL_MAX * sizeof(uint32_t)
+        + sizeof(SPUOutTail_t) + OUT_TAIL_MAX * 4 <= SPUFREEZE_F2_MAX_SIZE);
  if (ram)
   *ram = spu.spuMem;
  if (!pF || !pF2) return 0;                            // first check
@@ -263,14 +342,43 @@ long DoFreeze(int ulFreezeMode, struct SPUFreeze * pF, unsigned short **ram,
  if(ulFreezeMode)                                      // info or save?
   {//--------------------------------------------------//
    int xa_left = 0, cdda_left = 0;
-   do_samples(cycles, 1);
+   int xa_tail = 0, xa_kept = 1, out_tail;
+   SPUXaTail_t * tail;
+   SPUOutTail_t * out;
+   // The sound unit is not run up to the present here: it would be the
+   // taking of a state that moves the machine. One call mixes at most NSSIZE
+   // samples, so after a frame longer than that the unit is behind, and a
+   // machine that takes states would hand out its samples in other frames
+   // than a machine that takes none. The state says how far the unit has
+   // played (cycles_played), and a load goes on from there.
+
+   out_tail = ((unsigned char *)spu.pS - spu.pSpuBuffer) / 4;
+   if (out_tail < 0 || out_tail > OUT_TAIL_MAX)
+    out_tail = 0;
+
+   if(spu.XAPlay!=spu.XAFeed)                          // xa waiting to be played
+    {
+     xa_tail = spu.XAFeed - spu.XAPlay;
+     if (xa_tail < 0)
+      xa_tail = spu.XAEnd - spu.XAPlay + spu.XAFeed - spu.XAStart;
+     if (xa_tail > XA_TAIL_MAX)
+      xa_tail = 0, xa_kept = 0;                        // too much: the old way
+    }
 
    if (ulFreezeMode == 1)
-    memset(pF, 0, sizeof(*pF));
+    {
+     memset(pF, 0, sizeof(*pF));
+     // filled field by field below, with some fields left alone: what
+     // is left must not be what the buffer held, or a state loaded and
+     // saved again differs from itself
+     memset(pFO, 0, sizeof(*pFO));
+    }
 
    strcpy(pF->PluginName, "PBOSS");
    pF->PluginVersion = 5;
-   pF->Size = ossOffset + sizeof(SPUOSSFreeze_t);
+   pF->Size = ossOffset + sizeof(SPUOSSFreeze_t)
+            + sizeof(SPUXaTail_t)+xa_tail*sizeof(uint32_t)
+            + sizeof(SPUOutTail_t)+out_tail*4;
 
    if(ulFreezeMode==2) return 1;                       // info mode? ok, bye
                                                        // save mode:
@@ -278,12 +386,16 @@ long DoFreeze(int ulFreezeMode, struct SPUFreeze * pF, unsigned short **ram,
    regAreaGet(H_SPUstat) = spu.spuStat;
    memcpy(pF->SPUPorts, spu.regArea, 0x200);
 
-   if(spu.xapGlobal && spu.XAPlay!=spu.XAFeed)         // some xa
+   if(spu.XAPlay!=spu.XAFeed)                          // some xa
     {
      xa_left = spu.XAFeed - spu.XAPlay;
      if (xa_left < 0)
       xa_left = spu.XAEnd - spu.XAPlay + spu.XAFeed - spu.XAStart;
-     pFO->xa = *spu.xapGlobal;
+     // the last sector's decoder, for the old way only: the block after
+     // keeps the samples themselves, and an instance that loaded a state
+     // has no decoder until the next sector comes
+     if (!xa_kept && spu.xapGlobal)
+      pFO->xa = *spu.xapGlobal;
     }
    else if (spu.CDDAPlay != spu.CDDAFeed)
     {
@@ -336,6 +448,26 @@ long DoFreeze(int ulFreezeMode, struct SPUFreeze * pF, unsigned short **ram,
       pFO->s_chan[i].iLoop=spu.s_chan[i].pLoop-spu.spuMemC;
     }
 
+   tail = (SPUXaTail_t *)(pFO+1);
+   tail->magic = XA_TAIL_MAGIC;
+   tail->count = xa_tail;
+   tail->play_at = xa_kept ? (uint32_t)(spu.XAPlay - spu.XAStart) : ~0u;
+   if (xa_tail)
+    {
+     uint32_t * d = (uint32_t *)(tail+1);
+     uint32_t * p = spu.XAPlay;
+     for (i = 0; i < xa_tail; i++)
+      {
+       d[i] = *p++;
+       if (p == spu.XAEnd) p = spu.XAStart;
+      }
+    }
+
+   out = (SPUOutTail_t *)((uint32_t *)(tail+1) + xa_tail);
+   out->magic = OUT_TAIL_MAGIC;
+   out->count = out_tail;
+   memcpy(out+1, spu.pSpuBuffer, out_tail * 4);
+
    return 1;
    //--------------------------------------------------//
   }
@@ -354,17 +486,53 @@ long DoFreeze(int ulFreezeMode, struct SPUFreeze * pF, unsigned short **ram,
    pFO = NULL;
  }
 
+ // The registers written again below would first run the unit up to the
+ // present, with half of the state in place, and the output of that is
+ // thrown away further down. The unit is held where the state has it
+ // until the load is done.
+ cycles_played = spu.cycles_played;
+ spu.cycles_played = cycles;
+ // LoadStateV5 reads a count of zero as "the state does not say", which
+ // is what a state from an old version has. A state with the blocks added
+ // after SPUOSSFreeze_t always says: zero is a unit that has not played yet.
+ if (pFO)
+  tail_header = xa_tail_header(pF, pFO, ossOffset);
+ if (tail_header)
+  cycles_played = pFO->cycles_played;
+
  spu.XAPlay = spu.XAFeed = spu.XAStart;
  spu.CDDAPlay = spu.CDDAFeed = spu.CDDAStart;
  spu.cdClearSamples = 512;
- if (pFO && pFO->xa_left && pFO->xa.nsamples) {        // start xa again
+ if (tail_header) {
+  const SPUXaTail_t * tail = (const SPUXaTail_t *)(pFO+1);
+  // this copy's block keeps the place in the ring, unless there was too
+  // much to keep; the January copy's has the samples alone, from the start
+  if (tail_header == sizeof(SPUXaTail_t)
+      ? tail->play_at < (uint32_t)(spu.XAEnd - spu.XAStart)
+      : tail->count != 0)
+   xa_tail = tail;
+ }
+ if (xa_tail) {                                        // the xa buffer as it was
+  const uint32_t * s = (const uint32_t *)((const unsigned char *)xa_tail + tail_header);
+  uint32_t * p = spu.XAStart
+   + (tail_header == sizeof(SPUXaTail_t) ? xa_tail->play_at : 0);
+  spu.XAPlay = p;
+  for (i = 0; i < (int)xa_tail->count; i++) {
+   *p++ = s[i];
+   if (p == spu.XAEnd) p = spu.XAStart;
+  }
+  spu.XAFeed = p;
+ }
+ else if (pFO && pFO->xa_left && pFO->xa.nsamples) {   // start xa again
   FeedXA(&pFO->xa);
   spu.XAPlay = spu.XAFeed - pFO->xa_left;
   if (spu.XAPlay < spu.XAStart)
    spu.XAPlay = spu.XAStart;
  }
- else if (pFO && pFO->cdda_left) {                     // start cdda again
-  FeedCDDA((void *)pFO->xa.pcm, pFO->cdda_left * 4);
+ // the save keeps cd audio only when no xa is waiting, and the kept xa
+ // block above says whether it was
+ if (pFO && pFO->cdda_left && (xa_tail || !(pFO->xa_left && pFO->xa.nsamples))) {
+  FeedCDDA((void *)pFO->xa.pcm, pFO->cdda_left * 4); // start cdda again
  }
 
  // not in old savestates
@@ -410,6 +578,22 @@ long DoFreeze(int ulFreezeMode, struct SPUFreeze * pF, unsigned short **ram,
   spu.rvb->CurrAddr = spu.rvb->StartAddr;
 
  ClearWorkingState();
+
+ if (tail_header) {                                    // output waiting
+  const SPUXaTail_t * tail = (const SPUXaTail_t *)(pFO+1);
+  size_t after = tail_header + tail->count * sizeof(uint32_t);
+  size_t at = ossOffset + sizeof(*pFO) + after;
+  const SPUOutTail_t * out =
+   (const SPUOutTail_t *)((const unsigned char *)tail + after);
+  if (pF->Size >= at + sizeof(*out) && out->magic == OUT_TAIL_MAGIC
+      && out->count <= OUT_TAIL_MAX && pF->Size >= at + sizeof(*out) + out->count * 4) {
+   memcpy(spu.pSpuBuffer, out+1, out->count * 4);
+   spu.pS = (short *)(spu.pSpuBuffer + out->count * 4);
+  }
+ }
+
+ spu.cycles_played = cycles_played;
+ spu.cdvolAfterLoad = 1;
 
  if (spu.spuCtrl & CTRL_IRQ)
   schedule_next_irq();

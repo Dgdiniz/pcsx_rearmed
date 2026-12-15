@@ -1090,13 +1090,29 @@ uint32_t GPUreadStatus(void)
   return ret;
 }
 
+// In free slots of GPUFreeze_t::ulControl (the registers take 0x00-0x0f and
+// 0xe0-0xe7), what decides whether a vertical blank hands out a new picture.
+#define GPU_FREEZE_EXT_MAGIC 0x34584c52 // "RLX4"
+#define GPU_FREEZE_EXT_AT    0xf8
+// In 0x10-0xdf, what goes on between two GP0 accesses: the transfer to or
+// from vram under way, the read latch, and the command words not run yet.
+#define GPU_FREEZE_IO_MAGIC  0x35584c52 // "RLX5"
+#define GPU_FREEZE_IO_AT     0x10
+#define GPU_FREEZE_IO_WORDS  13
+#define GPU_FREEZE_CMD_MAX   (0xe0 - GPU_FREEZE_IO_AT - GPU_FREEZE_IO_WORDS)
+
 long GPUfreeze(uint32_t type, GPUFreeze_t *freeze, uint16_t **vram_ptr)
 {
   int i;
 
   switch (type) {
     case 1: // save
-      if (gpu.cmd_len > 0) {
+      // the command words not run yet go into the state as they are
+      // (below): running them here would tell the emulator the GPU is
+      // busy from now, and a machine that takes a state would run on
+      // another way than one that takes none. Only more words than the
+      // state has room for are run first.
+      if (gpu.cmd_len > GPU_FREEZE_CMD_MAX) {
         flush_cmd_buffer(&gpu);
         sync_ecmds_status_bits(&gpu);
       }
@@ -1105,6 +1121,24 @@ long GPUfreeze(uint32_t type, GPUFreeze_t *freeze, uint16_t **vram_ptr)
       memcpy(freeze->ulControl, gpu.regs, sizeof(gpu.regs));
       memcpy(freeze->ulControl + 0xe0, gpu.ex_regs, sizeof(gpu.ex_regs));
       freeze->ulStatus = gpu.status;
+      freeze->ulControl[GPU_FREEZE_EXT_AT] = GPU_FREEZE_EXT_MAGIC;
+      freeze->ulControl[GPU_FREEZE_EXT_AT + 1] = gpu.state.fb_dirty
+        | (gpu.state.fb_dirty_display_area << 1) | (gpu.state.blanked << 2)
+        | (gpu.state.use_alternative_flip << 3);
+      freeze->ulControl[GPU_FREEZE_EXT_AT + 2] = gpu.frameskip.last_flip_frame;
+      if (gpu.cmd_len <= GPU_FREEZE_CMD_MAX) {
+        uint32_t *io = freeze->ulControl + GPU_FREEZE_IO_AT;
+        io[0] = GPU_FREEZE_IO_MAGIC;
+        io[1] = gpu.dma.x; io[2] = gpu.dma.y; io[3] = gpu.dma.w; io[4] = gpu.dma.h;
+        io[5] = (uint16_t)gpu.dma.offset | ((uint32_t)(uint16_t)gpu.dma.is_read << 16);
+        io[6] = gpu.dma_start.x; io[7] = gpu.dma_start.y;
+        io[8] = gpu.dma_start.w; io[9] = gpu.dma_start.h;
+        io[10] = (uint16_t)gpu.dma_start.offset
+          | ((uint32_t)(uint16_t)gpu.dma_start.is_read << 16);
+        io[11] = gpu.gp0;
+        io[12] = gpu.cmd_len;
+        memcpy(io + GPU_FREEZE_IO_WORDS, gpu.cmd_buffer, gpu.cmd_len * 4);
+      }
       break;
     case 0: // load
       sync_renderer(&gpu);
@@ -1114,9 +1148,46 @@ long GPUfreeze(uint32_t type, GPUFreeze_t *freeze, uint16_t **vram_ptr)
       gpu.cmd_len = 0;
       for (i = 8; i > 1; i--)
         GPUwriteStatus((i << 24) | freeze->ulControl[i]);
+      // the writes above leave the command number in each register's top
+      // byte, which a register still at its reset value did not have: put
+      // back the registers as they were saved
+      memcpy(gpu.regs, freeze->ulControl, sizeof(gpu.regs));
       renderer_sync_ecmds(gpu.ex_regs);
       renderer_update_caches(0, 0, 1024, 512, 0);
       gpu_async_sync_ecmds(&gpu);
+      // running the draw mode command again sets the low bits of the status
+      // from it, where the machine that saved had them from the last
+      // primitive drawn: the status goes back to what was saved
+      gpu.status = freeze->ulStatus;
+      // rewriting the display start above takes the drawing not yet shown as
+      // shown, as a flip by the game does: what decides the next picture goes
+      // back to what was saved, when the state has it
+      if (freeze->ulControl[GPU_FREEZE_EXT_AT] == GPU_FREEZE_EXT_MAGIC) {
+        uint32_t flags = freeze->ulControl[GPU_FREEZE_EXT_AT + 1];
+        gpu.state.fb_dirty = flags & 1;
+        gpu.state.fb_dirty_display_area = (flags >> 1) & 1;
+        gpu.state.blanked = (flags >> 2) & 1;
+        gpu.state.use_alternative_flip = (flags >> 3) & 1;
+        gpu.frameskip.last_flip_frame = freeze->ulControl[GPU_FREEZE_EXT_AT + 2];
+      }
+      // what goes on between two GP0 accesses, as it was saved; a state
+      // that does not have it: no transfer under way, rather than the one
+      // of the machine that was here before
+      memset(&gpu.dma, 0, sizeof(gpu.dma));
+      memset(&gpu.dma_start, 0, sizeof(gpu.dma_start));
+      if (freeze->ulControl[GPU_FREEZE_IO_AT] == GPU_FREEZE_IO_MAGIC
+          && freeze->ulControl[GPU_FREEZE_IO_AT + 12] <= GPU_FREEZE_CMD_MAX) {
+        const uint32_t *io = freeze->ulControl + GPU_FREEZE_IO_AT;
+        gpu.dma.x = io[1]; gpu.dma.y = io[2]; gpu.dma.w = io[3]; gpu.dma.h = io[4];
+        gpu.dma.offset = (int16_t)io[5]; gpu.dma.is_read = (int16_t)(io[5] >> 16);
+        gpu.dma_start.x = io[6]; gpu.dma_start.y = io[7];
+        gpu.dma_start.w = io[8]; gpu.dma_start.h = io[9];
+        gpu.dma_start.offset = (int16_t)io[10];
+        gpu.dma_start.is_read = (int16_t)(io[10] >> 16);
+        gpu.gp0 = io[11];
+        gpu.cmd_len = io[12];
+        memcpy(gpu.cmd_buffer, io + GPU_FREEZE_IO_WORDS, gpu.cmd_len * 4);
+      }
       break;
   }
 

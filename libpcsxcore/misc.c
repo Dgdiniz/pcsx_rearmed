@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <assert.h>
 #include "misc.h"
+#include "sio.h"
 #include "cdrom.h"
 #include "cdrom-async.h"
 #include "mdec.h"
@@ -771,10 +772,36 @@ struct misc_save_data {
 	u32 frame_counter;
 	int CdromFrontendId;
 	u32 save_counter;
-	u32 reserved[32];
+	// what the interpreter carries from one instruction to the next, in
+	// the room the block keeps for later fields: its size does not change
+	u32 ext_magic;
+	u32 subCycle;
+	u32 dloadVal[2];
+	u8  dloadSel;
+	u8  dloadReg[2];
+	u8  stop;
+	// the memory cards' flags, and a sum of each card's data to tell whether
+	// the card changed since the state was taken
+	u8  mcdFlag[2];
+	u8  mcdPad[2];
+	u32 mcdSum[2];
+	u32 reserved[24];
 };
+#define MISC_EXT_MAGIC 0x31584c52 // "RLX1"
 
 #define EX_SCREENPIC_SIZE (128 * 96 * 3)
+
+// FNV-1a over a memory card's data, four bytes at a time
+static u32 mcd_sum(const char *data)
+{
+	u32 h = 2166136261u, v;
+	int i;
+	for (i = 0; i < MCD_SIZE; i += 4) {
+		memcpy(&v, data + i, 4);
+		h = (h ^ v) * 16777619u;
+	}
+	return h;
+}
 
 int SaveState(const char *file) {
 	struct misc_save_data *misc = (void *)(psxRegs.ptrs.psxH + 0xf000);
@@ -808,8 +835,23 @@ int SaveState(const char *file) {
 	misc->gpuSr = HW_GPU_STATUS;
 	misc->frame_counter = frame_counter;
 	misc->CdromFrontendId = CdromFrontendId;
-	misc->save_counter = ++save_counter;
+	// taking a state does not count states: the count would be in the state,
+	// and a machine that takes states would hold other bytes than one that
+	// takes none
+	misc->save_counter = save_counter;
 	memset(misc->reserved, 0, sizeof(misc->reserved));
+	misc->ext_magic = MISC_EXT_MAGIC;
+	misc->subCycle = psxRegs.subCycle;
+	misc->dloadVal[0] = psxRegs.dloadVal[0];
+	misc->dloadVal[1] = psxRegs.dloadVal[1];
+	misc->dloadSel = psxRegs.dloadSel;
+	misc->dloadReg[0] = psxRegs.dloadReg[0];
+	misc->dloadReg[1] = psxRegs.dloadReg[1];
+	misc->stop = psxRegs.stop;
+	misc->mcdFlag[0] = McdFlag[0];
+	misc->mcdFlag[1] = McdFlag[1];
+	misc->mcdSum[0] = mcd_sum(Mcd1Data);
+	misc->mcdSum[1] = mcd_sum(Mcd2Data);
 
 	psxCpu->Notify(R3000ACPU_NOTIFY_BEFORE_SAVE, NULL);
 
@@ -875,6 +917,7 @@ int SaveState(const char *file) {
 
 int LoadState(const char *file) {
 	struct misc_save_data *misc = (void *)(psxRegs.ptrs.psxH + 0xf000);
+	struct misc_save_data ext = { 0, };
 	u32 biosBranchCheckOld = psxRegs.biosBranchCheck;
 	u32 oldCP0sr = psxRegs.CP0.n.SR;
 	union {
@@ -951,6 +994,10 @@ int LoadState(const char *file) {
 		CdromFrontendId = misc->CdromFrontendId;
 		if (misc->save_counter)
 			save_counter = misc->save_counter;
+		if (misc->ext_magic == MISC_EXT_MAGIC) {
+			ext = *misc;
+			psxRegs.stop = misc->stop;
+		}
 	}
 
 	if (Config.HLE)
@@ -961,7 +1008,12 @@ int LoadState(const char *file) {
 	GPU_freeze(0, &u.gpu_hdr, &vram);
 	assert(vram);
 	SaveFuncs.read(f, vram, 1024*512*2);
-	gpuSyncPluginSR();
+	// The emulator's copy of the video status is brought up to the plugin's
+	// when it is read. A state that has the copy keeps it as it was:
+	// bringing it up here makes a state loaded and saved straight back
+	// differ from the state that was loaded.
+	if (misc->magic != MISC_MAGIC)
+		gpuSyncPluginSR();
 
 	// spu
 	SaveFuncs.read(f, &Size, 4);
@@ -982,6 +1034,14 @@ int LoadState(const char *file) {
 	}
 
 	sioFreeze(f, 0);
+	// The cards' flags as they were, unless a card changed since the state
+	// was taken: a load does not change a card, and telling the game it did
+	// makes a machine that loads states run another way than one that takes
+	// none. A state without them keeps what sioFreeze set: both cards new.
+	if (ext.ext_magic == MISC_EXT_MAGIC) {
+		McdFlag[0] = ext.mcdFlag[0] | (mcd_sum(Mcd1Data) != ext.mcdSum[0] ? 8 : 0);
+		McdFlag[1] = ext.mcdFlag[1] | (mcd_sum(Mcd2Data) != ext.mcdSum[1] ? 8 : 0);
+	}
 	cdrFreeze(f, 0);
 	psxHwFreeze(f, 0);
 	psxRcntFreeze(f, 0);
@@ -1002,6 +1062,17 @@ int LoadState(const char *file) {
 		psxMemOnIsolate((psxRegs.CP0.n.SR >> 16) & 1);
 
 	psxCpu->Notify(R3000ACPU_NOTIFY_AFTER_LOAD_STATE, NULL);
+
+	// the notification above clears what the interpreter carries between
+	// instructions; a state that has it puts it back
+	if (ext.ext_magic == MISC_EXT_MAGIC) {
+		psxRegs.subCycle = ext.subCycle;
+		psxRegs.dloadVal[0] = ext.dloadVal[0];
+		psxRegs.dloadVal[1] = ext.dloadVal[1];
+		psxRegs.dloadSel = ext.dloadSel;
+		psxRegs.dloadReg[0] = ext.dloadReg[0];
+		psxRegs.dloadReg[1] = ext.dloadReg[1];
+	}
 
 	result = 0;
 cleanup:

@@ -603,10 +603,33 @@ s32 psxRcntFreeze( void *f, s32 Mode )
             _psxRcntWmode( i, rcnts[i].mode );
             count = (psxRegs.cycle - rcnts[i].cycleStart) / rcnts[i].rate;
             if (count > 0x1000)
+            {
+                // the part already run of the count the counter is in is
+                // kept: writing the count alone starts that count again,
+                // and the machine that loads then ticks at other cycles
+                // than the machine that saved
+                u32 part = (psxRegs.cycle - rcnts[i].cycleStart) % rcnts[i].rate;
                 _psxRcntWcount( i, count & 0xffff );
+                rcnts[i].cycleStart -= part;
+            }
         }
         scheduleRcntBase();
-        psxRcntSet();
+        {
+            // The next counter event as the state has it. Setting it again
+            // gives the same moment counted from the present, and a state
+            // loaded and saved straight back would not have the bytes it
+            // was loaded from; when the moment is the same, the state's own
+            // way of writing it is kept.
+            u32 since = psxRegs.psxNextsCounter, after = psxRegs.psxNextCounter;
+            psxRcntSet();
+            if (since + after == psxRegs.psxNextsCounter + psxRegs.psxNextCounter)
+            {
+                psxRegs.psxNextsCounter = since;
+                psxRegs.psxNextCounter = after;
+                psxRegs.intCycle[PSXINT_RCNT].sCycle = since;
+                psxRegs.intCycle[PSXINT_RCNT].cycle = after;
+            }
+        }
     }
 
     return 0;

@@ -1237,21 +1237,12 @@ static void intClear(u32 Addr, u32 Size) {
 static void intNotify(enum R3000Anote note, void *data) {
 	switch (note) {
 	case R3000ACPU_NOTIFY_BEFORE_SAVE:
-#ifdef HANDLE_LOAD_DELAY
-		// the load may happen on a different core, so avoid
-		// any possibility of a situation with delay load effects
-		if (psxRegs.dloadReg[0] || psxRegs.dloadReg[1]) {
-			u32 i, code = intFakeFetch(psxRegs.pc);
-			for (i = 0; i < 2; i++) {
-				u32 r = psxRegs.dloadReg[i];
-				if (r && (r == _Rt_ || r == _Rs_))
-					break;
-			}
-			if (unlikely(i != 2))
-				execI(&psxRegs);
-		}
-#endif
-		dloadFlush(&psxRegs);
+		// A load still on its way is saved with the state (misc.c), and a
+		// state loaded here puts it back: taking a state leaves the machine
+		// as it was. Running an instruction or completing the load here
+		// would make a machine that takes states run another way than one
+		// that takes none. A state taken with a load on its way and loaded
+		// by the recompiler loses that load.
 		break;
 	case R3000ACPU_NOTIFY_AFTER_LOAD:
 	case R3000ACPU_NOTIFY_AFTER_LOAD_STATE:

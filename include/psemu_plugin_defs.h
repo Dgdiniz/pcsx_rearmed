@@ -268,7 +268,9 @@ typedef struct SPUFreeze {
 	//xa_decode_t xa;
 } SPUFreeze_t;
 
-#define SPUFREEZE_F2_MAX_SIZE 0xc000
+// with room, after SPUOSSFreeze_t, for the sound the unit still has to hand
+// out (plugins/dfsound/freeze.c)
+#define SPUFREEZE_F2_MAX_SIZE 0x18000
 
 /*         NET PlugIn v2       */
 /* Added by linuzappz@pcsx.net */

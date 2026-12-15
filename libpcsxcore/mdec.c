@@ -711,20 +711,29 @@ int mdecFreeze(void *f, int Mode) {
 	gzfreeze(&mdec.reg0, sizeof(mdec.reg0));
 	gzfreeze(&mdec.reg1, sizeof(mdec.reg1));
 
-	v = (u8 *)mdec.rl - base;
+	// Taking a state leaves the decoder as it was: the two pointers and the
+	// place in the block being handed out are only set when a state is
+	// loaded. They used to be set on a save too, which put the pointers
+	// inside the memory (a state saved again then had other bytes) and sent
+	// the place in the block back to its start, on a load as well.
+	v = ((u8 *)mdec.rl - base) & 0x1ffffe;
 	gzfreeze(&v, sizeof(v));
-	mdec.rl = (u16 *)(base + (v & 0x1ffffe));
-	v = (u8 *)mdec.rl_end - base;
+	if (Mode == 0)
+		mdec.rl = (u16 *)(base + (v & 0x1ffffe));
+	v = ((u8 *)mdec.rl_end - base) & 0x1ffffe;
 	gzfreeze(&v, sizeof(v));
-	mdec.rl_end = (u16 *)(base + (v & 0x1ffffe));
+	if (Mode == 0)
+		mdec.rl_end = (u16 *)(base + (v & 0x1ffffe));
 
 	v = 0;
 	if (mdec.block_buffer_pos)
 		v = mdec.block_buffer_pos - mdec.block_buffer;
 	gzfreeze(&v, sizeof(v));
-	mdec.block_buffer_pos = 0;
-	if (v && v < sizeof(mdec.block_buffer))
-		mdec.block_buffer_pos = mdec.block_buffer;
+	if (Mode == 0) {
+		mdec.block_buffer_pos = 0;
+		if (v && v < sizeof(mdec.block_buffer))
+			mdec.block_buffer_pos = mdec.block_buffer + v;
+	}
 
 	gzfreeze(&mdec.block_buffer, sizeof(mdec.block_buffer));
 	gzfreeze(&mdec.pending_dma1, sizeof(mdec.pending_dma1));
