@@ -120,6 +120,11 @@ static void *vout_buf;
 static void *vout_buf_ptr;
 static int vout_width = 256, vout_height = 240, vout_pitch_b = 256*2;
 static int vout_fb_dirty;
+/* The front no longer has the last picture it was given: it threw away the
+ * frames it ran without wanting a picture, or a state was loaded since. The
+ * next frame it wants a picture from hands one over, never a repeat, which
+ * would show a picture of the machine before. */
+static int vout_owed;
 static int psx_w, psx_h;
 static bool vout_can_dupe;
 static int display_internal_fps;
@@ -1386,6 +1391,8 @@ bool retro_unserialize(const void *data, size_t size)
    /* a successful restore overrides any reset requested before this call,
     * otherwise the next retro_run() would silently discard it */
    reset_pending = false;
+   /* the front's last picture is of the machine before the load */
+   vout_owed = 1;
    return true;
 }
 
@@ -3593,6 +3600,19 @@ void retro_run(void)
       pl_rearmed_cbs.fskip_dirty = 0;
    }
 
+   {
+      int av_enable = 0;
+      int picture_wanted = !environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av_enable)
+         || (av_enable & RETRO_AV_ENABLE_VIDEO);
+      if (!picture_wanted)
+         vout_owed = 1;
+      else if (vout_owed) {
+         /* nothing new this frame: the display as it stands */
+         if (!vout_fb_dirty)
+            GPU_showDisplay();
+         vout_owed = 0;
+      }
+   }
    video_cb((vout_fb_dirty || !vout_can_dupe) ? vout_buf_ptr : NULL,
        vout_width, vout_height, vout_pitch_b);
    vout_fb_dirty = 0;

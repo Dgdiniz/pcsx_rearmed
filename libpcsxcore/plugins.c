@@ -45,6 +45,7 @@ GPUdmaChain           GPU_dmaChain;
 GPUfreeze             GPU_freeze;
 GPUvBlank             GPU_vBlank;
 GPUgetScreenInfo      GPU_getScreenInfo;
+GPUshowDisplay        GPU_showDisplay;
 
 SPUinit               SPU_init;
 SPUshutdown           SPU_shutdown;
@@ -117,6 +118,7 @@ void *hGPUDriver = NULL;
 
 static void CALLBACK GPU__vBlank(int val) {}
 static void CALLBACK GPU__getScreenInfo(int *y, int *base_hres) {}
+static void CALLBACK GPU__showDisplay(void) {}
 
 #define LoadGpuSym1(dest, name) \
 	LoadSym(GPU_##dest, GPU##dest, name, TRUE);
@@ -150,6 +152,7 @@ static int LoadGPUplugin(const char *GPUdll) {
 	LoadGpuSym1(freeze, "GPUfreeze");
 	LoadGpuSym0(vBlank, "GPUvBlank");
 	LoadGpuSym0(getScreenInfo, "GPUgetScreenInfo");
+	LoadGpuSym0(showDisplay, "GPUshowDisplay");
 
 	return 0;
 }

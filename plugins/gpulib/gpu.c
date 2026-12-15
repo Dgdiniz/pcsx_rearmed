@@ -414,7 +414,9 @@ void GPUwriteStatus(uint32_t data)
       // that always set the same display area address
       if (changed || gpu.frameskip.last_flip_frame != frame)
       {
-        gpu.state.fb_dirty_display_area |= gpu.state.fb_dirty;
+        // a display that moved shows another part of vram, drawn or not
+        // since the last flip: what is handed out is what it shows
+        gpu.state.fb_dirty_display_area |= gpu.state.fb_dirty | changed;
         gpu.state.fb_dirty = 0;
         gpu.screen.src_x = src_x;
         gpu.screen.src_y = src_y;
@@ -1229,7 +1231,8 @@ static void GPUupdateLace(void)
     return;
   }
 
-  if (!gpu.state.fb_dirty_display_area)
+  // anything drawn since the last picture, seen on the display or not
+  if (!gpu.state.fb_dirty_display_area && !gpu.state.fb_dirty)
     return;
 
   if (gpu.frameskip.set) {
@@ -1253,6 +1256,7 @@ static void GPUupdateLace(void)
   gpu.state.enhancement_was_active = gpu.state.enhancement_active;
   if (updated) {
     gpu.state.fb_dirty_display_area = 0;
+    gpu.state.fb_dirty = 0;
     gpu.state.blanked = 0;
   }
 }
@@ -1286,6 +1290,27 @@ void GPUvBlank(int is_vblank, int lcf)
   }
   if ((!is_vblank) == gpu.state.use_alternative_flip)
     GPUupdateLace();
+}
+
+// Hands the front the picture the display shows now, as a vertical blank
+// that finds the display changed does: for a front that no longer has the
+// last picture it was given (it threw away the frames it ran without one,
+// or a state was loaded since). Only the drawing the renderer holds back is
+// finished first, as before any picture; the command words not run yet stay
+// as they are, so nothing the console reads changes.
+void GPUshowDisplay(void)
+{
+#ifndef RAW_FB_DISPLAY
+  if (gpu.status & PSX_GPU_STATUS_BLANKING) {
+    vout_blank(&gpu);
+    return;
+  }
+#endif
+  if (gpu_async_enabled(&gpu))
+    gpu_async_sync(&gpu);
+  else
+    renderer_flush_queues();
+  vout_update(&gpu, gpu.screen.src_x, gpu.screen.src_y);
 }
 
 void GPUgetScreenInfo(int *y, int *base_hres)

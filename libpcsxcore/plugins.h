@@ -61,6 +61,7 @@ typedef long (CALLBACK* GPUdmaChain)(uint32_t *, uint32_t, uint32_t *, int32_t *
 typedef long (CALLBACK* GPUfreeze)(uint32_t, GPUFreeze_t *, uint16_t **);
 typedef void (CALLBACK* GPUvBlank)(int, int);
 typedef void (CALLBACK* GPUgetScreenInfo)(int *, int *);
+typedef void (CALLBACK* GPUshowDisplay)(void);
 
 // GPU function pointers
 extern GPUinit          GPU_init;
@@ -77,6 +78,7 @@ extern GPUdmaChain      GPU_dmaChain;
 extern GPUfreeze        GPU_freeze;
 extern GPUvBlank        GPU_vBlank;
 extern GPUgetScreenInfo GPU_getScreenInfo;
+extern GPUshowDisplay   GPU_showDisplay;
 
 // CD-ROM
 struct CdrStat {

@@ -93,6 +93,7 @@ extern long GPUdmaChain(uint32_t *, uint32_t, uint32_t *, int32_t *);
 extern long GPUfreeze(uint32_t, void *, uint16_t **);
 extern void GPUvBlank(int, int);
 extern void GPUgetScreenInfo(int *y, int *base_hres);
+extern void GPUshowDisplay(void);
 extern void GPUrearmedCallbacks(const struct rearmed_cbs *cbs);
 
 
@@ -139,6 +140,7 @@ static const struct {
 	DIRECT_GPU(GPUfreeze),
 	DIRECT_GPU(GPUvBlank),
 	DIRECT_GPU(GPUgetScreenInfo),
+	DIRECT_GPU(GPUshowDisplay),
 	DIRECT_GPU(GPUrearmedCallbacks),
 };
 
