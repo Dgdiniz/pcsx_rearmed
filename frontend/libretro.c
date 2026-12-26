@@ -190,7 +190,7 @@ int multitap2 = 0;
 int in_enable_vibration = 1;
 static int in_enable_crosshair[2] = { 0, 0 };
 static int in_dualshock_analog_combo = 0;
-static bool in_dualshock_toggling = false;
+static bool in_dualshock_toggling[PORTS_NUMBER] = { false };
 
 // NegCon adjustment parameters
 // > The NegCon 'twist' action is somewhat awkward when mapped
@@ -3417,17 +3417,17 @@ static void update_input(void)
          if (type == PSE_PAD_TYPE_ANALOGPAD && in_dualshock_analog_combo != 0
              && ret == in_dualshock_analog_combo)
          {
-            if (!in_dualshock_toggling)
+            if (!in_dualshock_toggling[i])
             {
                int state = padToggleAnalog(i);
                char msg[32];
                snprintf(msg, sizeof(msg), "ANALOG %s", state ? "ON" : "OFF");
                show_notification(msg, 800, 1, RETRO_LOG_INFO);
-               in_dualshock_toggling = true;
+               in_dualshock_toggling[i] = true;
             }
-            return;
+            break;
          }
-         in_dualshock_toggling = false;
+         in_dualshock_toggling[i] = false;
 
          // Set digital inputs
          for (j = 0; j < RETRO_PSX_MAP_LEN; j++)
