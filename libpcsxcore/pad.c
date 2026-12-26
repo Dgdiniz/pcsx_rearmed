@@ -622,6 +622,13 @@ int padToggleAnalog(unsigned int index)
 	return r;
 }
 
+// Whether a dualshock's sticks are on, by the game or by its ANALOG button
+int padIsAnalog(unsigned int index)
+{
+	return index < sizeof(g.pads) / sizeof(g.pads[0])
+		&& g.pads[index].ds.padMode;
+}
+
 void padChanged(void)
 {
 	padReset();

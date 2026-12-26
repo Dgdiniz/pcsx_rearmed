@@ -3442,6 +3442,24 @@ static void update_input(void)
             in_analog_right[i][0] = axis_range_modifier(input_state_cb(i, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X), axis_bounds_modifier);
             in_analog_right[i][1] = axis_range_modifier(input_state_cb(i, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y), axis_bounds_modifier);
          }
+
+         // A dualshock starts with its sticks off, as the pad before it, which
+         // has none, and many games never turn them on. Until they are, the
+         // left stick presses the D-pad once it is a quarter of the way out:
+         // one direction, or two within 22.5 degrees of a diagonal (2/5 is
+         // the tangent of the angle where one begins).
+         if (type == PSE_PAD_TYPE_ANALOGPAD && !padIsAnalog(i))
+         {
+            int x = in_analog_left[i][0] - 128;
+            int y = in_analog_left[i][1] - 128;
+            if (x * x + y * y > 32 * 32)
+            {
+               if (abs(x) * 5 > abs(y) * 2)
+                  in_keystate[i] |= 1 << (x < 0 ? DKEY_LEFT : DKEY_RIGHT);
+               if (abs(y) * 5 > abs(x) * 2)
+                  in_keystate[i] |= 1 << (y < 0 ? DKEY_UP : DKEY_DOWN);
+            }
+         }
       }
    }
 }
